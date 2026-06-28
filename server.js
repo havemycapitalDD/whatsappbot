@@ -35,6 +35,11 @@ const TARGET_GROUPS = [
     process.env.GROUP_2
 ].filter(Boolean);
 
+const TARGET_CHANNELS = [
+    process.env.CHANNEL_1,
+    process.env.CHANNEL_2
+].filter(Boolean);
+
 const SENT_JOBS_FILE = "sentJobs.json";
 let sentJobs = new Set();
 
@@ -92,12 +97,23 @@ async function broadcastToGroups(message) {
     for (const groupId of TARGET_GROUPS) {
         try {
             await sock.sendMessage(groupId, { text: message });
-            console.log(`Sent successfully to ${groupId}`);
+            console.log(`Sent successfully to group ${groupId}`);
             await new Promise(resolve => setTimeout(resolve, 3000));
         } catch (err) {
-            console.log(`Failed sending to ${groupId}: `, err.message);
+            console.log(`Failed sending to group ${groupId}: `, err.message);
         }
     }
+
+    for (const channelId of TARGET_CHANNELS) {
+        try {
+            await sock.sendMessage(channelId, { text: message });
+            console.log(`Sent successfully to channel ${channelId}`);
+            await new Promise(resolve => setTimeout(resolve, 3000));
+        } catch (err) {
+            console.log(`Failed sending to channel ${channelId}: `, err.message);
+        }
+    }
+
     return true;
 }
 
@@ -280,6 +296,7 @@ app.get("/status", (req, res) => {
         sentJobsCount: sentJobs.size,
         loadingJobs: isLoadingJobs,
         groups: TARGET_GROUPS,
+        channels: TARGET_CHANNELS,
         uptimeSeconds: Math.floor(process.uptime())
     });
 });
@@ -302,6 +319,37 @@ app.get("/my-groups", async (req, res) => {
     }
 });
 
+app.get("/my-channels", async (req, res) => {
+    try {
+        if (!sock || !isWhatsAppConnected) {
+            return res.status(400).json({ error: "WhatsApp not connected" });
+        }
+
+        const channels = await sock.newsletterFetchAllParticipating();
+        res.json(channels);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.get("/channel-id", async (req, res) => {
+    try {
+        if (!sock || !isWhatsAppConnected) {
+            return res.status(400).json({ error: "WhatsApp not connected" });
+        }
+
+        const invite = req.query.invite;
+        if (!invite) {
+            return res.status(400).json({ error: "Pass ?invite=<invite_code> from the channel's invite link" });
+        }
+
+        const data = await sock.newsletterMetadata("invite", invite);
+        res.json(data);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 app.get("/test", async (req, res) => {
     try {
         await broadcastToGroups("🚀 Test message from CareerBoat Bot");
@@ -314,19 +362,6 @@ app.get("/test", async (req, res) => {
 app.post("/trigger", async (req, res) => {
     await processQueue();
     res.json({ success: true });
-});
-
-app.get("/check-api", async (req, res) => {
-    try {
-        const response = await axios.get(`${process.env.API_URL}&page=1`, {
-            headers: {
-                Authorization: `Bearer ${process.env.API_TOKEN}`
-            }
-        });
-        res.json(response.data);
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
 });
 
 /* ==================================================
