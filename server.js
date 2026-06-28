@@ -1,5 +1,4 @@
 require("dotenv").config();
-
 const express = require("express");
 const fs = require("fs");
 const axios = require("axios");
@@ -18,37 +17,53 @@ const app = express();
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-let sock;
+/* ==================================================
+GLOBALS
+================================================== */
+
+let sock = null;
+let isWhatsAppConnected = false;
+
 let jobQueue = [];
 let isLoadingJobs = false;
+
 let queueIntervalId = null;
+let refreshIntervalId = null;
 
 const TARGET_GROUPS = [
     process.env.GROUP_1,
     process.env.GROUP_2
 ].filter(Boolean);
 
+const SENT_JOBS_FILE = "sentJobs.json";
 let sentJobs = new Set();
 
-if (fs.existsSync("sentJobs.json")) {
+/* ==================================================
+LOAD SENT JOBS
+================================================== */
+
+if (fs.existsSync(SENT_JOBS_FILE)) {
     try {
-        sentJobs = new Set(
-            JSON.parse(fs.readFileSync("sentJobs.json", "utf8"))
-        );
-        console.log(`Loaded ${sentJobs.size} sent jobs`);
+        const data = JSON.parse(fs.readFileSync(SENT_JOBS_FILE, "utf8"));
+        sentJobs = new Set(data);
+        console.log(`Loaded ${sentJobs.size} previously sent jobs`);
     } catch (err) {
-        console.log("Unable to load sentJobs.json:", err.message);
+        console.log("Failed loading sent jobs:", err.message);
     }
 }
+
+/* ==================================================
+HELPERS
+================================================== */
 
 function saveSentJobs() {
     try {
         fs.writeFileSync(
-            "sentJobs.json",
+            SENT_JOBS_FILE,
             JSON.stringify([...sentJobs], null, 2)
         );
     } catch (err) {
-        console.log("Failed to save sentJobs.json:", err.message);
+        console.log("Failed saving sent jobs:", err.message);
     }
 }
 
@@ -60,51 +75,50 @@ function formatJobMessage(job) {
         `💼 *Type:* ${job.job_type || "N/A"}\n` +
         `🧑‍💻 *Experience:* ${job.experience_needed || "N/A"}\n\n` +
         `🔗 *Apply Here*\n${job.job_url || ""}\n\n` +
-        `🤖 CareerBoat Auto Job Bot`
+        `🌐 *For more jobs visit:*\nhttps://careerboat.ai/`
     );
 }
 
+/* ==================================================
+WHATSAPP SENDER
+================================================== */
+
 async function broadcastToGroups(message) {
-    if (!sock) return;
+    if (!sock || !isWhatsAppConnected) {
+        console.log("WhatsApp not connected. Skipping send.");
+        return false;
+    }
 
     for (const groupId of TARGET_GROUPS) {
         try {
-            await sock.sendMessage(groupId, {
-                text: message
-            });
-
-            console.log(`Sent to ${groupId}`);
-
-            await new Promise(resolve =>
-                setTimeout(resolve, 3000)
-            );
-
+            await sock.sendMessage(groupId, { text: message });
+            console.log(`Sent successfully to ${groupId}`);
+            await new Promise(resolve => setTimeout(resolve, 3000));
         } catch (err) {
-            console.log(
-                `Failed sending to ${groupId}:`,
-                err.message
-            );
+            console.log(`Failed sending to ${groupId}: `, err.message);
         }
     }
+    return true;
 }
 
-async function loadJobs() {
+/* ==================================================
+JOB LOADER
+================================================== */
 
-    if (isLoadingJobs) return;
+async function loadJobs() {
+    if (isLoadingJobs) {
+        console.log("Job loading already running. Skipping.");
+        return;
+    }
 
     isLoadingJobs = true;
 
     try {
-
-        console.log("Fetching jobs...");
-
-        let tempQueue = [];
-        const queueIds = new Set();
+        console.log("Refreshing jobs from API...");
+        const queueIds = new Set(jobQueue.map(j => String(j.id)));
+        let added = 0;
 
         for (let page = 1; page <= 36; page++) {
-
-            console.log(`Loading page ${page}/36`);
-
             const response = await axios.get(
                 `${process.env.API_URL}&page=${page}`,
                 {
@@ -122,319 +136,213 @@ async function loadJobs() {
             }
 
             for (const job of jobs) {
-
-                if (
-                    job &&
-                    job.id &&
-                    !sentJobs.has(job.id) &&
-                    !queueIds.has(job.id)
-                ) {
-                    queueIds.add(job.id);
-                    tempQueue.push(job);
+                if (!job?.id) {
+                    continue;
                 }
+
+                const id = String(job.id);
+
+                if (sentJobs.has(id) || queueIds.has(id)) {
+                    continue;
+                }
+
+                queueIds.add(id);
+                jobQueue.push(job);
+                added++;
             }
 
-            await new Promise(resolve =>
-                setTimeout(resolve, 1000)
-            );
+            await new Promise(resolve => setTimeout(resolve, 1000));
         }
 
-        jobQueue = tempQueue;
-
-        console.log(
-            `Queue loaded successfully. New jobs: ${jobQueue.length}`
-        );
-
+        console.log(`Refresh complete. Added ${added} new jobs. Queue size: ${jobQueue.length}`);
     } catch (err) {
-
-        console.log(
-            "loadJobs error:",
-            err.response?.data || err.message
-        );
-
+        console.log("Job refresh failed:", err.response?.data || err.message);
     } finally {
-
         isLoadingJobs = false;
     }
 }
 
-async function processQueue() {
+/* ==================================================
+QUEUE PROCESSOR
+================================================== */
 
+async function processQueue() {
     try {
+        if (!isWhatsAppConnected) {
+            console.log("WhatsApp disconnected. Queue paused.");
+            return;
+        }
 
         if (jobQueue.length === 0) {
-
-            console.log(
-                "Queue empty. Reloading jobs..."
-            );
-
+            console.log("Queue empty. Loading fresh jobs...");
             await loadJobs();
-
             return;
         }
 
         const job = jobQueue.shift();
+        if (!job || !job.id) {
+            return;
+        }
 
-        const message =
-            formatJobMessage(job);
+        const id = String(job.id);
+        if (sentJobs.has(id)) {
+            console.log(`Skipping duplicate job ${id}`);
+            return;
+        }
 
-        await broadcastToGroups(message);
+        const message = formatJobMessage(job);
+        const sent = await broadcastToGroups(message);
 
-        sentJobs.add(job.id);
+        if (!sent) {
+            return;
+        }
 
+        sentJobs.add(id);
         saveSentJobs();
-
-        console.log(
-            `Sent: ${job.job_title}`
-        );
-
+        console.log(`Job sent: ${job.job_title}`);
     } catch (err) {
-
-        console.log(
-            "Queue processing error:",
-            err.message
-        );
+        console.log("Queue processor error:", err.message);
     }
 }
 
+/* ==================================================
+WHATSAPP CONNECTION
+================================================== */
+
 async function startSock() {
+    try {
+        const { state, saveCreds } = await useMultiFileAuthState("auth_info");
+        const { version } = await fetchLatestBaileysVersion();
 
-    const {
-        state,
-        saveCreds
-    } = await useMultiFileAuthState(
-        "auth_info"
-    );
+        sock = makeWASocket({
+            version,
+            auth: state,
+            logger: P({ level: "silent" }),
+            browser: ["CareerBoat", "Chrome", "1.0"]
+        });
 
-    const {
-        version
-    } = await fetchLatestBaileysVersion();
+        sock.ev.on("creds.update", saveCreds);
 
-    sock = makeWASocket({
-        version,
-        auth: state,
-        logger: P({ level: "silent" }),
-        browser: [
-            "Windows",
-            "Chrome",
-            "Latest"
-        ]
-    });
-
-    sock.ev.on(
-        "creds.update",
-        saveCreds
-    );
-
-    sock.ev.on(
-        "connection.update",
-        async (update) => {
-
-            const {
-                connection,
-                qr,
-                lastDisconnect
-            } = update;
+        sock.ev.on("connection.update", async update => {
+            const { connection, qr, lastDisconnect } = update;
 
             if (qr) {
-
-                console.log(
-                    "\nScan QR Code:\n"
-                );
-
-                qrcode.generate(qr, {
-                    small: true
-                });
+                console.log("\nScan QR Code:\n");
+                qrcode.generate(qr, { small: true });
             }
 
             if (connection === "open") {
-
-                console.log(
-                    "✅ WHATSAPP CONNECTED"
-                );
+                isWhatsAppConnected = true;
+                console.log("✅ WHATSAPP CONNECTED");
 
                 await loadJobs();
-
-                // send first job immediately
                 await processQueue();
 
-                if (queueIntervalId) {
-                    clearInterval(
-                        queueIntervalId
-                    );
-                }
+                if (queueIntervalId) clearInterval(queueIntervalId);
+                if (refreshIntervalId) clearInterval(refreshIntervalId);
 
-                // 1 job every minute
-                queueIntervalId =
-                    setInterval(
-                        processQueue,
-                        60 * 1000
-                    );
+                // Send 1 job every 30 minutes
+                queueIntervalId = setInterval(processQueue, 30 * 60 * 1000);
+
+                // Refresh API every 5 minutes
+                refreshIntervalId = setInterval(loadJobs, 5 * 60 * 1000);
             }
 
             if (connection === "close") {
+                isWhatsAppConnected = false;
+                const statusCode = lastDisconnect?.error?.output?.statusCode;
+                console.log(`Connection closed. Status: ${statusCode}`);
 
-                const statusCode =
-                    lastDisconnect?.error?.output?.statusCode;
-
-                const shouldReconnect =
-                    statusCode !== DisconnectReason.loggedOut;
-
-                console.log(
-                    `Connection closed: ${statusCode}`
-                );
-
-                if (queueIntervalId) {
-
-                    clearInterval(
-                        queueIntervalId
-                    );
-
-                    queueIntervalId = null;
-                }
+                const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
 
                 if (shouldReconnect) {
-
-                    console.log(
-                        "Reconnecting..."
-                    );
-
-                    startSock();
+                    console.log("Attempting reconnect in 10 seconds...");
+                    setTimeout(startSock, 10000);
+                } else {
+                    console.log("Logged out. Delete auth_info and re-scan QR.");
                 }
             }
-        }
-    );
+        });
+    } catch (err) {
+        console.log("startSock error:", err.message);
+        setTimeout(startSock, 10000);
+    }
 }
 
-/* -------------------------
-   API ROUTES
---------------------------*/
+/* ==================================================
+API ROUTES
+================================================== */
 
 app.get("/status", (req, res) => {
-
     res.json({
-        connected: !!sock,
+        whatsappConnected: isWhatsAppConnected,
         queueLength: jobQueue.length,
         sentJobsCount: sentJobs.size,
-        groups: TARGET_GROUPS
+        loadingJobs: isLoadingJobs,
+        groups: TARGET_GROUPS,
+        uptimeSeconds: Math.floor(process.uptime())
     });
 });
 
 app.get("/my-groups", async (req, res) => {
-
     try {
+        if (!sock || !isWhatsAppConnected) {
+            return res.status(400).json({ error: "WhatsApp not connected" });
+        }
 
-        const groups =
-            await sock.groupFetchAllParticipating();
-
-        const result =
-            Object.entries(groups).map(
-                ([jid, group]) => ({
-                    jid,
-                    name: group.subject
-                })
-            );
+        const groups = await sock.groupFetchAllParticipating();
+        const result = Object.entries(groups).map(([jid, group]) => ({
+            jid,
+            name: group.subject
+        }));
 
         res.json(result);
-
     } catch (err) {
-
-        res.status(500).json({
-            error: err.message
-        });
+        res.status(500).json({ error: err.message });
     }
 });
 
 app.get("/test", async (req, res) => {
-
     try {
-
-        await sock.sendMessage(
-            TARGET_GROUPS[0],
-            {
-                text: "🚀 Test message from Job Bot"
-            }
-        );
-
-        res.send("Message sent");
-
+        await broadcastToGroups("🚀 Test message from CareerBoat Bot");
+        res.send("Test message sent");
     } catch (err) {
-
-        res.send(err.message);
-    }
-});
-
-app.get("/job-test", async (req, res) => {
-
-    try {
-
-        const message =
-            `🚀 *New DevOps Job*\n\n` +
-            `📌 *Title:* AWS Cloud DevOps Engineer\n` +
-            `📍 *Location:* Telangana, India\n` +
-            `💼 *Type:* Full Time\n` +
-            `🧑‍💻 *Experience:* 8-10 Years\n\n` +
-            `🔗 https://www.linkedin.com/jobs/view/4321400945`;
-
-        await broadcastToGroups(
-            message
-        );
-
-        res.send("Job sent");
-
-    } catch (err) {
-
-        res.send(err.message);
+        res.status(500).send(err.message);
     }
 });
 
 app.post("/trigger", async (req, res) => {
-
-    processQueue();
-
-    res.json({
-        success: true,
-        message: "Triggered"
-    });
+    await processQueue();
+    res.json({ success: true });
 });
 
 app.get("/check-api", async (req, res) => {
-
     try {
-
-        const response =
-            await axios.get(
-                `${process.env.API_URL}&page=1`,
-                {
-                    headers: {
-                        Authorization:
-                            `Bearer ${process.env.API_TOKEN}`
-                    }
-                }
-            );
-
-        res.json(response.data);
-
-    } catch (err) {
-
-        res.status(500).json({
-            error: err.message
+        const response = await axios.get(`${process.env.API_URL}&page=1`, {
+            headers: {
+                Authorization: `Bearer ${process.env.API_TOKEN}`
+            }
         });
+        res.json(response.data);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
     }
 });
 
-const PORT =
-    process.env.PORT || 3000;
+/* ==================================================
+INITIALIZATION
+================================================== */
+
+const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
-
-    console.log(
-        `Server running on port ${PORT}`
-    );
+    console.log(`Server running on port ${PORT}`);
 });
 
+// Save sent jobs backup every 5 mins
 setInterval(() => {
     saveSentJobs();
 }, 5 * 60 * 1000);
 
+// Start WhatsApp socket connection
 startSock();
